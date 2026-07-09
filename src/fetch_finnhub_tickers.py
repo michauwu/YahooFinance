@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 # ---------------------------------------------------------------------------
 _log_dir = Path(__file__).parent.parent / "logs"
 _log_dir.mkdir(exist_ok=True)
-_log_file = _log_dir / f"{date.today()}.log"
+_log_file = _log_dir / f"fetch_finnhub_tickers_{date.today()}.log"
 
 logging.basicConfig(
     level=logging.INFO,
