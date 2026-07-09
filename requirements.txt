@@ -1,0 +1,8 @@
+certifi==2026.6.17
+charset-normalizer==3.4.7
+finnhub-python==2.4.29
+idna==3.18
+mysql-connector-python==9.7.0
+python-dotenv==1.2.2
+requests==2.34.2
+urllib3==2.7.0
