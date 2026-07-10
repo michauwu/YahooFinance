@@ -69,7 +69,6 @@ ON DUPLICATE KEY UPDATE
     figi             = VALUES(figi),
     share_class_figi = VALUES(share_class_figi),
     currency         = VALUES(currency),
-    fetched_date     = VALUES(fetched_date),
     updated_at       = CURRENT_TIMESTAMP
 """
 
