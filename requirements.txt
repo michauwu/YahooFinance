@@ -6,3 +6,4 @@ mysql-connector-python==9.7.0
 python-dotenv==1.2.2
 requests==2.34.2
 urllib3==2.7.0
+yfinance==1.5.1
