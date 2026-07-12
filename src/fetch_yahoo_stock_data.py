@@ -56,6 +56,8 @@ DB_CONFIG = {
 _responses_dir = Path(__file__).parent.parent / "data" / "responses"
 _responses_dir.mkdir(parents=True, exist_ok=True)
 
+DEFAULT_BATCH_SIZE = int(os.getenv("DB_BATCH_SIZE", 500))
+
 # Fields known to occasionally come back as 'Infinity' / 'NaN' / absurdly
 # large numbers from yfinance — coerce these to NULL rather than fail the insert.
 SUSPECT_NUMERIC_FIELDS = (
@@ -133,7 +135,13 @@ def build_row(ticker: dict, columns: list[str]) -> tuple:
     return tuple(row)
 
 
-def upload_to_db(conn, responses: list[dict], columns: list[str], snapshot_date: date) -> int:
+def upload_to_db(
+    conn,
+    responses: list[dict],
+    columns: list[str],
+    snapshot_date: date,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> int:
     placeholders = ", ".join(["%s"] * (len(columns) + 1))
     quoted_columns = ", ".join(f"`{c}`" for c in columns)
     sql = f"INSERT INTO stock_data (SNPST_DT, {quoted_columns}) VALUES ({placeholders})"
@@ -144,16 +152,24 @@ def upload_to_db(conn, responses: list[dict], columns: list[str], snapshot_date:
             continue
         rows.append((snapshot_date, *build_row(ticker, columns)))
 
+    total = len(rows)
+    log.info("Uploading %d rows to stock_data in batches of %d …", total, batch_size)
+
     cursor = conn.cursor()
+    inserted = 0
     try:
-        log.info("Uploading %d rows to stock_data …", len(rows))
-        cursor.executemany(sql, rows)
-        conn.commit()
-        log.info("Done. Rows affected: %d", cursor.rowcount)
-        return cursor.rowcount
+        for start in range(0, total, batch_size):
+            batch = rows[start:start + batch_size]
+            cursor.executemany(sql, batch)
+            conn.commit()
+            inserted += cursor.rowcount
+            log.info("  batch %d–%d done (rows affected so far: %d/%d)",
+                      start + 1, start + len(batch), inserted, total)
+        log.info("Done. Rows affected: %d", inserted)
+        return inserted
     except Exception:
         conn.rollback()
-        log.error("DB error — transaction rolled back.")
+        log.error("DB error — transaction rolled back for current batch.")
         raise
     finally:
         cursor.close()
