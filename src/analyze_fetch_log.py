@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-Parse a fetch_yahoo_stock_data.py log file and record problematic tickers
-(errored, empty/no-data, or slow fetches) into `ticker_fetch_issues`.
+Scan every fetch_yahoo_stock_data.py log file in logs/ and record problematic
+tickers (errored, empty/no-data, or slow fetches) into `ticker_fetch_issues`.
+
+Dates already present in `processed_logs` are skipped, so this is safe to
+re-run repeatedly (e.g. daily via cron) — only new log dates get parsed.
+`processed_logs` gets a row for every scanned date regardless of whether any
+issues were found, so a clean run isn't re-parsed on the next invocation.
 
 "Slow" is derived from the gap between consecutive "Fetching" log timestamps
 — the elapsed time between one ticker's fetch starting and the next one's.
 
 Usage:
-    python analyze_fetch_log.py [log_filename] [--slow-threshold SECONDS]
-
-`log_filename` is looked up inside logs/ (defaults to today's
-fetch_yahoo_stock_data_<YYYY-MM-DD>.log).
+    python analyze_fetch_log.py [--slow-threshold SECONDS] [--force]
 
 Requires in .env:
     DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
@@ -20,6 +22,7 @@ import argparse
 import re
 import sys
 from datetime import date, datetime
+from pathlib import Path
 
 import db
 
@@ -81,56 +84,97 @@ ON DUPLICATE KEY UPDATE
 """
 
 
-def upload_issues(issues: list[dict], log_date: date) -> int:
+def upload_issues(conn, issues: list[dict], log_date: date) -> int:
     rows = [
         (i["symbol"], log_date, i["issue_type"], i["detail"], i["duration_seconds"])
         for i in issues
     ]
-    conn = db.get_connection()
-    try:
-        return db.batched_executemany(conn, UPSERT_SQL, rows, log=log)
-    finally:
-        conn.close()
+    return db.batched_executemany(conn, UPSERT_SQL, rows, log=log)
 
 
-def log_date_from_filename(filename: str) -> date:
+def mark_processed(conn, log_date: date, issue_count: int) -> None:
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO processed_logs (log_date, issue_count)
+        VALUES (%s, %s)
+        ON DUPLICATE KEY UPDATE
+            issue_count  = VALUES(issue_count),
+            processed_at = CURRENT_TIMESTAMP
+        """,
+        (log_date, issue_count),
+    )
+    conn.commit()
+    cursor.close()
+
+
+def log_date_from_filename(filename: str) -> date | None:
     match = re.search(r"_(\d{4}-\d{2}-\d{2})\.log$", filename)
     if match:
         return datetime.strptime(match.group(1), "%Y-%m-%d").date()
-    log.warning("Could not parse date from filename %s, using today.", filename)
-    return date.today()
+    return None
+
+
+def find_log_files() -> list[Path]:
+    logs_dir = db.PROJECT_ROOT / "logs"
+    return sorted(logs_dir.glob("fetch_yahoo_stock_data_*.log"))
+
+
+def get_processed_dates(conn) -> set[date]:
+    cursor = conn.cursor()
+    cursor.execute("SELECT log_date FROM processed_logs")
+    dates = {row[0] for row in cursor.fetchall()}
+    cursor.close()
+    return dates
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "log_filename", nargs="?",
-        default=f"fetch_yahoo_stock_data_{date.today()}.log",
-        help="Log filename inside logs/ (default: today's fetch_yahoo_stock_data log)",
-    )
-    parser.add_argument(
         "--slow-threshold", type=float, default=DEFAULT_SLOW_THRESHOLD_SECONDS,
         help=f"Seconds above which a fetch is flagged as slow (default: {DEFAULT_SLOW_THRESHOLD_SECONDS})",
     )
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Re-analyze logs even if their date is already marked processed",
+    )
     args = parser.parse_args()
 
-    log_path = db.PROJECT_ROOT / "logs" / args.log_filename
-    if not log_path.exists():
-        raise FileNotFoundError(f"No such log file: {log_path}")
-
-    log_date = log_date_from_filename(args.log_filename)
-    log.info("=== Analyzing %s (log date %s) ===", args.log_filename, log_date)
-
-    with open(log_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-
-    issues = parse_log(lines, args.slow_threshold)
-    if not issues:
-        log.info("No issues found — nothing to upload.")
+    log_files = find_log_files()
+    if not log_files:
+        log.info("No fetch_yahoo_stock_data log files found in logs/.")
         return
 
-    inserted = upload_issues(issues, log_date)
-    log.info("=== Done. %d issue rows upserted. ===", inserted)
+    conn = db.get_connection()
+    try:
+        processed_dates = get_processed_dates(conn) if not args.force else set()
+
+        for log_path in log_files:
+            log_date = log_date_from_filename(log_path.name)
+            if log_date is None:
+                log.warning("Skipping %s — could not parse date from filename.", log_path.name)
+                continue
+            if log_date in processed_dates:
+                log.info("Skipping %s — log_date %s already in processed_logs.",
+                          log_path.name, log_date)
+                continue
+
+            log.info("=== Analyzing %s (log date %s) ===", log_path.name, log_date)
+            with open(log_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+
+            issues = parse_log(lines, args.slow_threshold)
+            if issues:
+                inserted = upload_issues(conn, issues, log_date)
+                log.info("%d issue rows upserted for %s.", inserted, log_path.name)
+            else:
+                log.info("No issues found in %s.", log_path.name)
+
+            mark_processed(conn, log_date, len(issues))
+    finally:
+        conn.close()
+
+    log.info("=== Done. ===")
 
 
 if __name__ == "__main__":

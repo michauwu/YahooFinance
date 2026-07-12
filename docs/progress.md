@@ -2,7 +2,22 @@
 
 _Last updated: 2026-07-12_
 
-## What's done (2026-07-12 session)
+## What's done (2026-07-12 session, part 2 — perf investigation + ticker health tracking)
+
+- **Resolved the open unique-index question from part 1**: `stock_data` already has `UNIQUE KEY i_snp_sym (SNPST_DT, symbol)` (confirmed by reading `scripts/yf_stock_data.sql`). The upsert conversion from part 1 is safe — no migration needed.
+- **Found and fixed a leftover `LIMIT 100` on the ticker query** in `fetch_yahoo_stock_data.py` (`fetch_tickers`) — an artifact from earlier dry-run testing that never got removed. Was silently truncating every run to 100 tickers. Removed.
+- **Diagnosed the "old script = 218min, new script = 5.5h" runtime gap.** Root cause: **yfinance version drift**, not the code. User confirmed installing the older package versions (from the old `tmp/` script's environment) into the new script's venv made it fast again — verified via a live side-by-side timestamp comparison at the same ticker checkpoint (676/30851) showing the new script actually running ~30% *faster* once the old yfinance version was in place. Newer yfinance releases apparently do more per-request work (cookie/crumb negotiation, browser impersonation) as Yahoo's anti-bot measures evolved.
+  - **Still open**: need the exact working yfinance (and possibly requests/urllib3) version string from the user to pin in `requirements.txt` — not yet provided.
+- **Built ticker health tracking**, per user's idea to stop wasting time on chronically bad tickers:
+  - `scripts/ticker_fetch_issues.sql` — new table, one row per (symbol, log_date, issue_type), where issue_type ∈ `error` / `no_data` / `slow`.
+  - `scripts/processed_logs.sql` — new table tracking which log dates have already been analyzed (`log_date` PK, `issue_count`), so clean runs (zero issues) aren't needlessly re-parsed.
+  - `scripts/alter_finnhub_us_tickers_add_active.sql` — adds `active TINYINT(1) DEFAULT 1` to `finnhub_us_tickers`; `scripts/finnhub_us_tickers.sql` snapshot updated to match.
+  - `src/analyze_fetch_log.py` — new script. Scans every `fetch_yahoo_stock_data_*.log` in `logs/`, skips dates already in `processed_logs` (safe to cron daily), classifies each ticker fetch as `error` (from "Failed to fetch" log lines), `no_data` (from "No data returned" lines), or `slow` (derived from the gap between consecutive "Fetching" timestamps — no log format change needed, default threshold 5s via `--slow-threshold`). Upserts into `ticker_fetch_issues`, marks the date processed in `processed_logs` regardless of outcome.
+  - `fetch_yahoo_stock_data.py`'s ticker query now filters `WHERE active = 1`.
+  - **Design decision (user's call): exclusion is manual, not automatic.** `analyze_fetch_log.py` only populates the issues table — a human reviews `ticker_fetch_issues` and flips `finnhub_us_tickers.active = 0` by hand (e.g. `UPDATE finnhub_us_tickers SET active = 0 WHERE symbol IN (...)`). No auto-deactivation logic exists or was requested.
+- **Refactored the 4 `src/` scripts into a shared `src/db.py` module** (config/logging/connection/column-introspection/batched-executemany) — see below, still accurate.
+
+## What's done (2026-07-12 session, part 1 — batching + shared db module)
 
 - **Full run on the rpi hit `Lost connection to MySQL server during query`** — a single `executemany` inserting ~29,463 rows (150MB JSON) in one shot almost certainly exceeded `max_allowed_packet`. User confirmed DB itself is fine (reachable via phpMyAdmin), so this was a client-side packet-size issue, not an outage.
 - Added `src/upload_stock_data.py` — standalone script to re-upload an already-fetched JSON file from `data/responses/<filename>` without re-fetching from Yahoo. Takes filename as a positional arg, parses snapshot date from the `_YYYYMMDD.json` suffix (falls back to today if unparseable). This exists so a failed/aborted upload can be retried without burning another full Yahoo fetch cycle.
@@ -35,11 +50,15 @@ Also:
 - **No rate limiting yet.** If a full run against the entire `finnhub_us_tickers` list gets throttled/blocked by Yahoo, next step is to add delay/backoff (was deliberately left out of MVP).
 - yfinance ~1.5.1 was the version installed/tested; pin drift is possible since Yahoo's unofficial API changes without notice.
 - **Large bulk inserts need batching** — confirmed via a real failure (`Lost connection to MySQL server during query` on a 29k-row single `executemany`). Both fetch and upload scripts now batch by default; don't revert to single-shot `executemany` for `stock_data`.
-- **Upsert idempotency depends on an unverified unique index.** See flag above — confirm `stock_data (SNPST_DT, symbol)` has a unique key before relying on reruns being safe.
+- **`stock_data` upsert idempotency: confirmed safe.** `UNIQUE KEY i_snp_sym (SNPST_DT, symbol)` already exists — no action needed (previous session's open flag is resolved).
+- **yfinance version matters a lot for runtime.** Don't casually bump `yfinance` in `requirements.txt` without re-timing a real run — a version bump alone caused a ~2.5x slowdown (218min → 5.5h) previously. Exact safe version still needs to be pinned (open item below).
+- **Three new tables exist only as `.sql` files, not yet applied to the live DB as of this note**: `ticker_fetch_issues`, `processed_logs`, and the `finnhub_us_tickers.active` column (via `alter_finnhub_us_tickers_add_active.sql`). `fetch_yahoo_stock_data.py` and `analyze_fetch_log.py` will error until these are applied.
 
 ## Open / next steps
 
-- **Verify/add the unique index** on `stock_data (SNPST_DT, symbol)` — blocking item for trusting upsert-based reruns.
+- **Apply the three pending DDL files** on the live DB before running `fetch_yahoo_stock_data.py` or `analyze_fetch_log.py` again: `scripts/ticker_fetch_issues.sql`, `scripts/processed_logs.sql`, `scripts/alter_finnhub_us_tickers_add_active.sql`.
+- **Get and pin the working yfinance version** (and check requests/urllib3) into `requirements.txt` — user confirmed a fast run with older packages but hasn't yet supplied the exact version string.
 - **Retry the 2026-07-12 upload** (`data/responses/yf_tickers_data_20260712.json`) using the new batched `upload_stock_data.py` now that the packet-size issue is fixed — outcome not yet confirmed as of this note.
-- Check whether the earlier failed run left partial rows for snapshot date 2026-07-12 in `stock_data` before assuming a clean rerun.
+- Check whether the earlier failed run left partial rows for snapshot date 2026-07-12 in `stock_data` before assuming a clean rerun (low risk now that upsert + confirmed unique key are in place, but worth a sanity check once).
+- Once `ticker_fetch_issues` has real data, review it and manually deactivate chronically bad tickers via `finnhub_us_tickers.active = 0`.
 - No automated tests exist yet for these scripts — verification so far is manual/dry-run only.
