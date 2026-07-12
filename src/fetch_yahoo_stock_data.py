@@ -40,7 +40,7 @@ SUSPECT_NUMERIC_FIELDS = (
 # ---------------------------------------------------------------------------
 def fetch_tickers(conn) -> list[str]:
     cursor = conn.cursor()
-    cursor.execute("SELECT symbol FROM finnhub_us_tickers ORDER BY symbol limit 100")
+    cursor.execute("SELECT symbol FROM finnhub_us_tickers WHERE active = 1 ORDER BY symbol")
     symbols = [row[0] for row in cursor.fetchall()]
     cursor.close()
     log.info("Loaded %d tickers from finnhub_us_tickers.", len(symbols))

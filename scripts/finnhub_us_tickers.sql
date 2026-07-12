@@ -9,5 +9,6 @@ CREATE TABLE `finnhub_us_tickers` (
   `currency` varchar(10) DEFAULT NULL,
   `fetched_date` date NOT NULL COMMENT 'Calendar date of the successful download',
   `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  `active` tinyint(1) NOT NULL DEFAULT 1,
   PRIMARY KEY (`symbol`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
