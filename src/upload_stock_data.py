@@ -13,51 +13,15 @@ Requires in .env:
 
 import argparse
 import json
-import logging
 import re
 import sys
 from datetime import date, datetime
-from pathlib import Path
 
-import mysql.connector
-from dotenv import load_dotenv
-import os
+import db
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-_log_dir = Path(__file__).parent.parent / "logs"
-_log_dir.mkdir(exist_ok=True)
-_log_file = _log_dir / f"upload_stock_data_{date.today()}.log"
+log = db.setup_logging("upload_stock_data")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(_log_file, encoding="utf-8"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-_env_path = Path(__file__).parent.parent / "config" / ".env"
-load_dotenv(_env_path)
-
-DB_CONFIG = {
-    "host":     os.getenv("DB_HOST"),
-    "port":     int(os.getenv("DB_PORT", 3306)),
-    "database": os.getenv("DB_NAME"),
-    "user":     os.getenv("DB_USER"),
-    "password": os.getenv("DB_PASSWORD"),
-}
-
-_responses_dir = Path(__file__).parent.parent / "data" / "responses"
-
-DEFAULT_BATCH_SIZE = int(os.getenv("DB_BATCH_SIZE", 500))
+_responses_dir = db.PROJECT_ROOT / "data" / "responses"
 
 # Fields known to occasionally come back as 'Infinity' / 'NaN' / absurdly
 # large numbers from yfinance — coerce these to NULL rather than fail the insert.
@@ -84,20 +48,11 @@ def load_responses(filename: str) -> list[dict]:
 
 
 def snapshot_date_from_filename(filename: str) -> date:
-    match = re.search(r"(\d{8})", filename)
+    match = re.search(r"_(\d{8})\.json$", filename)
     if match:
         return datetime.strptime(match.group(1), "%Y%m%d").date()
     log.warning("Could not parse date from filename %s, using today.", filename)
     return date.today()
-
-
-def get_stock_data_columns(conn) -> list[str]:
-    cursor = conn.cursor()
-    cursor.execute("SHOW COLUMNS FROM stock_data")
-    columns = [row[0] for row in cursor.fetchall()]
-    cursor.close()
-    columns.remove("SNPST_DT")
-    return columns
 
 
 def build_row(ticker: dict, columns: list[str]) -> tuple:
@@ -111,44 +66,29 @@ def build_row(ticker: dict, columns: list[str]) -> tuple:
     return tuple(row)
 
 
+def build_upsert_sql(columns: list[str]) -> str:
+    placeholders = ", ".join(["%s"] * (len(columns) + 1))
+    quoted_columns = ", ".join(f"`{c}`" for c in columns)
+    update_clause = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in columns)
+    return (
+        f"INSERT INTO stock_data (SNPST_DT, {quoted_columns}) VALUES ({placeholders}) "
+        f"ON DUPLICATE KEY UPDATE {update_clause}"
+    )
+
+
 def upload_to_db(
     conn,
     responses: list[dict],
     columns: list[str],
     snapshot_date: date,
-    batch_size: int = DEFAULT_BATCH_SIZE,
+    batch_size: int = db.DEFAULT_BATCH_SIZE,
 ) -> int:
-    placeholders = ", ".join(["%s"] * (len(columns) + 1))
-    quoted_columns = ", ".join(f"`{c}`" for c in columns)
-    sql = f"INSERT INTO stock_data (SNPST_DT, {quoted_columns}) VALUES ({placeholders})"
-
-    rows = []
-    for ticker in responses:
-        if not ticker.get("symbol"):
-            continue
-        rows.append((snapshot_date, *build_row(ticker, columns)))
-
-    total = len(rows)
-    log.info("Uploading %d rows to stock_data in batches of %d …", total, batch_size)
-
-    cursor = conn.cursor()
-    inserted = 0
-    try:
-        for start in range(0, total, batch_size):
-            batch = rows[start:start + batch_size]
-            cursor.executemany(sql, batch)
-            conn.commit()
-            inserted += cursor.rowcount
-            log.info("  batch %d–%d done (rows affected so far: %d/%d)",
-                      start + 1, start + len(batch), inserted, total)
-        log.info("Done. Rows affected: %d", inserted)
-        return inserted
-    except Exception:
-        conn.rollback()
-        log.error("DB error — transaction rolled back for current batch.")
-        raise
-    finally:
-        cursor.close()
+    sql = build_upsert_sql(columns)
+    rows = [
+        (snapshot_date, *build_row(ticker, columns))
+        for ticker in responses if ticker.get("symbol")
+    ]
+    return db.batched_executemany(conn, sql, rows, batch_size, log=log)
 
 
 # ---------------------------------------------------------------------------
@@ -158,8 +98,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("filename", help="JSON filename inside data/responses")
     parser.add_argument(
-        "--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
-        help=f"Rows per INSERT batch (default: {DEFAULT_BATCH_SIZE}, override via DB_BATCH_SIZE env var)",
+        "--batch-size", type=int, default=db.DEFAULT_BATCH_SIZE,
+        help=f"Rows per INSERT batch (default: {db.DEFAULT_BATCH_SIZE}, override via DB_BATCH_SIZE env var)",
     )
     args = parser.parse_args()
 
@@ -167,9 +107,9 @@ def main() -> None:
     snapshot_date = snapshot_date_from_filename(args.filename)
     log.info("=== Uploading %s (snapshot date %s) ===", args.filename, snapshot_date)
 
-    conn = mysql.connector.connect(**DB_CONFIG)
+    conn = db.get_connection()
     try:
-        columns = get_stock_data_columns(conn)
+        columns = db.get_columns(conn, "stock_data", exclude=("SNPST_DT",))
         upload_to_db(conn, responses, columns, snapshot_date, args.batch_size)
     finally:
         conn.close()

@@ -111,8 +111,8 @@ CREATE TABLE `stock_data` (
   `uuid` varchar(255) DEFAULT NULL,
   `volume` bigint(20) DEFAULT NULL,
   `yield` decimal(14,10) DEFAULT NULL,
+  UNIQUE KEY `i_snp_sym` (`SNPST_DT`,`symbol`) USING BTREE,
   KEY `i_snpst_dt` (`SNPST_DT`),
   KEY `i_symbol` (`symbol`),
-  KEY `i_snp_sym` (`SNPST_DT`,`symbol`),
   KEY `i_sector` (`sector`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPRESSED

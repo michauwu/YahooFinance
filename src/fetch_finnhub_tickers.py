@@ -11,47 +11,15 @@ Requires in .env:
 
 import os
 import sys
-import logging
 from datetime import date
-from pathlib import Path
 
 import finnhub
-import mysql.connector
-from dotenv import load_dotenv
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-_log_dir = Path(__file__).parent.parent / "logs"
-_log_dir.mkdir(exist_ok=True)
-_log_file = _log_dir / f"fetch_finnhub_tickers_{date.today()}.log"
+import db
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(_log_file, encoding="utf-8"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-_env_path = Path(__file__).parent.parent / "config" / ".env"
-load_dotenv(_env_path)
-
+log = db.setup_logging("fetch_finnhub_tickers")
 
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
-DB_CONFIG = {
-    "host":     os.getenv("DB_HOST"),
-    "port":     int(os.getenv("DB_PORT", 3306)),
-    "database": os.getenv("DB_NAME"),
-    "user":     os.getenv("DB_USER"),
-    "password": os.getenv("DB_PASSWORD"),
-}
 
 # ---------------------------------------------------------------------------
 # Upsert SQL
@@ -112,22 +80,11 @@ def build_rows(symbols: list[dict], today: date) -> list[tuple]:
 
 
 def upsert_to_db(rows: list[tuple]) -> None:
-    """Open a single transaction and bulk-upsert all rows."""
-    log.info("Connecting to MySQL at %s:%s …", DB_CONFIG["host"], DB_CONFIG["port"])
-    conn = mysql.connector.connect(**DB_CONFIG)
-    cursor = conn.cursor()
-
+    """Bulk-upsert all rows in batched transactions."""
+    conn = db.get_connection()
     try:
-        log.info("Upserting %d rows …", len(rows))
-        cursor.executemany(UPSERT_SQL, rows)
-        conn.commit()
-        log.info("Done. Rows affected: %d", cursor.rowcount)
-    except Exception:
-        conn.rollback()
-        log.error("DB error — transaction rolled back. Yesterday's data is intact.")
-        raise
+        db.batched_executemany(conn, UPSERT_SQL, rows, log=log)
     finally:
-        cursor.close()
         conn.close()
 
 
