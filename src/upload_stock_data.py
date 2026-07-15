@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-Upload a previously saved Yahoo Finance JSON response file into `stock_data`.
+Upload previously saved Yahoo Finance JSON response files into `stock_data`.
 
 Usage:
-    python upload_stock_data.py <filename>
+    python upload_stock_data.py [folder]
 
-`<filename>` is looked up inside data/responses (e.g. yf_tickers_data_20260710.json).
+`[folder]` is a folder inside data/responses containing one or more
+*.json files (default: data/responses itself). Each file is uploaded,
+then moved into a `processed/` subfolder of that folder. Files with a
+stray trailing comma before the closing `]` (an old-script artifact)
+are fixed automatically before parsing.
 
 Requires in .env:
     DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
@@ -14,14 +18,17 @@ Requires in .env:
 import argparse
 import json
 import re
+import shutil
 import sys
 from datetime import date, datetime
+from pathlib import Path
 
 import db
 
 log = db.setup_logging("upload_stock_data")
 
 _responses_dir = db.PROJECT_ROOT / "data" / "responses"
+PROCESSED_SUBDIR = "processed"
 
 # Fields known to occasionally come back as 'Infinity' / 'NaN' / absurdly
 # large numbers from yfinance — coerce these to NULL rather than fail the insert.
@@ -37,14 +44,29 @@ SUSPECT_NUMERIC_FIELDS = (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def load_responses(filename: str) -> list[dict]:
-    path = _responses_dir / filename
+def fix_trailing_comma(text: str) -> str:
+    """Some old-script JSON files have a stray lone ',' line before the
+    closing ']', e.g. '}\\n,\\n]'. Strip it so json.loads doesn't choke."""
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if len(lines) >= 2 and lines[-2].strip() == ",":
+        del lines[-2]
+    return "\n".join(lines)
+
+
+def load_responses(path: Path) -> list[dict]:
     if not path.exists():
         raise FileNotFoundError(f"No such file: {path}")
     with open(path, "r", encoding="utf-8") as f:
-        responses = json.load(f)
+        text = f.read()
+    responses = json.loads(fix_trailing_comma(text))
     log.info("Loaded %d responses from %s", len(responses), path)
     return responses
+
+
+def find_json_files(folder: Path) -> list[Path]:
+    return sorted(p for p in folder.glob("*.json") if p.is_file())
 
 
 def snapshot_date_from_filename(filename: str) -> date:
@@ -96,25 +118,44 @@ def upload_to_db(
 # ---------------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("filename", help="JSON filename inside data/responses")
+    parser.add_argument(
+        "folder", nargs="?", default=".",
+        help="Folder inside data/responses containing *.json files (default: data/responses itself)",
+    )
     parser.add_argument(
         "--batch-size", type=int, default=db.DEFAULT_BATCH_SIZE,
         help=f"Rows per INSERT batch (default: {db.DEFAULT_BATCH_SIZE}, override via DB_BATCH_SIZE env var)",
     )
     args = parser.parse_args()
 
-    responses = load_responses(args.filename)
-    snapshot_date = snapshot_date_from_filename(args.filename)
-    log.info("=== Uploading %s (snapshot date %s) ===", args.filename, snapshot_date)
+    folder = _responses_dir if args.folder == "." else _responses_dir / args.folder
+    files = find_json_files(folder)
+    if not files:
+        log.info("No .json files found in %s", folder)
+        return
+
+    processed_dir = folder / PROCESSED_SUBDIR
+    processed_dir.mkdir(exist_ok=True)
 
     conn = db.get_connection()
     try:
         columns = db.get_columns(conn, "stock_data", exclude=("SNPST_DT",))
-        upload_to_db(conn, responses, columns, snapshot_date, args.batch_size)
+        succeeded, failed = 0, 0
+        for path in files:
+            try:
+                responses = load_responses(path)
+                snapshot_date = snapshot_date_from_filename(path.name)
+                log.info("=== Uploading %s (snapshot date %s) ===", path.name, snapshot_date)
+                upload_to_db(conn, responses, columns, snapshot_date, args.batch_size)
+                shutil.move(str(path), str(processed_dir / path.name))
+                succeeded += 1
+            except Exception as exc:
+                log.error("Failed to upload %s: %s", path.name, exc)
+                failed += 1
     finally:
         conn.close()
 
-    log.info("=== Upload complete ===")
+    log.info("=== Upload complete: %d succeeded, %d failed ===", succeeded, failed)
 
 
 if __name__ == "__main__":

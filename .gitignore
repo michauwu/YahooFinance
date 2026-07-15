@@ -1,11 +1,15 @@
 # Virtual environment
-.venv/
+.venv*/
+venv*/
 
 # Environment variables
 config/.env
 
 # Logs
+poc/*.json
+
+#POC downloaded transcripts
 logs/*.log
 
 # Generated data
-data/responses/*.json
+data/responses/

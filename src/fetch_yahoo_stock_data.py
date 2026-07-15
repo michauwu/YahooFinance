@@ -8,10 +8,15 @@ Usage:
 
 Requires in .env:
     DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
+Optional:
+    YF_REQUEST_DELAY_SECONDS (default: 0.3)
+    YF_RATE_LIMIT_DELAY_SECONDS (default: 300)
 """
 
 import json
+import os
 import sys
+import time
 from datetime import date
 from pathlib import Path
 
@@ -23,6 +28,16 @@ log = db.setup_logging("fetch_yahoo_stock_data")
 
 _responses_dir = db.PROJECT_ROOT / "data" / "responses"
 _responses_dir.mkdir(parents=True, exist_ok=True)
+
+# Delay between per-ticker requests, in seconds. Yahoo has been timing out
+# requests made back-to-back; a small pause avoids tripping their rate limiting.
+REQUEST_DELAY_SECONDS = float(os.getenv("YF_REQUEST_DELAY_SECONDS", 0.3))
+
+# Longer cooldown applied when Yahoo responds with a rate-limit error.
+RATE_LIMIT_DELAY_SECONDS = float(os.getenv("YF_RATE_LIMIT_DELAY_SECONDS", 300))
+
+# Substrings identifying a rate-limit response across yfinance/requests versions.
+RATE_LIMIT_MARKERS = ("rate limit", "too many requests", "429")
 
 # Fields known to occasionally come back as 'Infinity' / 'NaN' / absurdly
 # large numbers from yfinance — coerce these to NULL rather than fail the insert.
@@ -65,6 +80,14 @@ def fetch_yahoo_data(symbols: list[str]) -> list[dict]:
             responses.append(info)
         except Exception as exc:
             log.error("Failed to fetch %s: %s", symbol, exc)
+            if any(marker in str(exc).lower() for marker in RATE_LIMIT_MARKERS):
+                log.warning(
+                    "Rate limit hit — cooling down for %.0fs before continuing.",
+                    RATE_LIMIT_DELAY_SECONDS,
+                )
+                time.sleep(RATE_LIMIT_DELAY_SECONDS)
+                continue
+        time.sleep(REQUEST_DELAY_SECONDS)
 
     log.info("Fetched %d/%d tickers successfully.", len(responses), total)
     return responses
