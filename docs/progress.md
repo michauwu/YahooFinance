@@ -1,6 +1,15 @@
 # Progress — Yahoo Finance stock data sync
 
-_Last updated: 2026-07-12_
+_Last updated: 2026-07-30_
+
+## What's done (2026-07-30 session — market movers screener)
+
+- **Promoted `tmp/stockOfDay.py` → `src/fetch_market_movers.py`** (prototype deleted, along with its root-level JSON output files). Fetches the predefined Yahoo screens `day_gainers`, `day_losers`, `most_actives` via `yf.screen()`, dumps the raw combined responses to `data/responses/market_movers_<YYYYMMDD>.json` (backfill insurance — the table is MVP-narrow), then upserts into a new `market_movers` table. Reuses the `db.py` helpers, the rate-limit cooldown pattern, and the introspection-driven upsert from `fetch_yahoo_stock_data.py`.
+- **One shared table for all three screens** (decision): `market_movers` with a `screen` discriminator column and `UNIQUE KEY i_snp_scr_sym (SNPST_DT, screen, symbol)` — idempotent daily reruns. MVP columns only: symbol, shortName, regularMarketPrice, regularMarketChange, regularMarketChangePercent, regularMarketVolume, averageDailyVolume3Month (3-month chosen over 10-day as the baseline for spotting unusual volume).
+- Added `scripts/market_movers.sql` (DDL) and `MOVERS_COUNT` to `config/.env.example`.
+- Intended schedule: daily via cron on the RPi5 after US market close, e.g. `30 22 * * 1-5` (adjust for Pi timezone/DST).
+- **Not yet applied to the live DB**: `scripts/market_movers.sql` — apply manually before the first run (DB unreachable from the sandbox, as usual).
+- Verified in sandbox: `py_compile` passes; live fetch + DB run must happen on the RPi5.
 
 ## What's done (2026-07-12 session, part 2 — perf investigation + ticker health tracking)
 
